@@ -282,6 +282,9 @@ pub struct Controller {
     export_stmap: qt_method!(fn(&self, folder_url: QUrl, per_frame: bool)),
     stmap_progress: qt_signal!(progress: f64, ready: usize, total: usize),
 
+    export_frame: qt_method!(fn(&self, timestamp_ms: f64, output_url: QUrl)),
+    frame_exported: qt_signal!(url: QString, error: QString),
+
     // ---------- REDline conversion ----------
     find_redline: qt_method!(fn(&self) -> QString),
     // ---------- REDline conversion ----------
@@ -2425,6 +2428,29 @@ impl Controller {
         });
     }
 
+    fn export_frame(&self, timestamp_ms: f64, output_url: QUrl) {
+        let output_url = util::qurl_to_encoded(output_url);
+
+        let report = util::qt_queued_callback(QPointer::from(self as &Self), move |this, result: Result<String, String>| {
+            match result {
+                Ok(url)  => this.frame_exported(QString::from(url), QString::default()),
+                Err(err) => this.frame_exported(QString::default(), QString::from(err)),
+            }
+        });
+
+        let input_file = self.stabilizer.input_file.read().clone();
+        if input_file.url.is_empty() {
+            report(Err("Video is not loaded".into()));
+            return;
+        }
+
+        let stab = self.stabilizer.clone();
+
+        core::run_threaded(move || {
+            report(export_frame_blocking(&stab, &input_file.url, timestamp_ms, &output_url));
+        });
+    }
+
     fn is_nle_installed(&self) -> bool {
         #[cfg(any(target_os = "windows", target_os = "macos"))] {
             crate::nle_plugins::is_nle_installed("openfx") || crate::nle_plugins::is_nle_installed("adobe")
@@ -2472,6 +2498,111 @@ impl Controller {
     fn image_to_b64(&self, img: QImage) -> QString { util::image_to_b64(img) }
     fn copy_to_clipboard(&self, text: QString) { util::copy_to_clipboard(text) }
     fn data_folder(&self) -> QUrl { QUrl::from(QString::from(gyroflow_core::filesystem::path_to_url(gyroflow_core::settings::data_dir().to_str().unwrap_or_default()))) }
+}
+
+fn export_frame_blocking(stab: &Arc<StabilizationManager>, input_url: &str, timestamp_ms: f64, output_url: &str) -> Result<String, String> {
+    use crate::core::stabilization::{ Stabilization, ComputeParams };
+
+    let (fps, duration_ms, frame_offset, output_size) = {
+        let p = stab.params.read();
+        (p.fps, p.duration_ms, p.frame_offset, p.output_size)
+    };
+    if fps <= 0.0 { return Err("Video is not loaded".into()); }
+    let frame_interval_ms = 1000.0 / fps;
+    // Shift the lookup timestamp by the frame offset, same as the preview and render pipelines
+    let offset_us = (frame_offset as f64 / fps * 1_000_000.0).round() as i64;
+
+    // The decoder seeks to the keyframe at or before the range start and decodes forward, so start a few frames before the target
+    let start_ms = (timestamp_ms - frame_interval_ms * 3.0).max(0.0);
+    let end_ms = (timestamp_ms + frame_interval_ms * 4.0).min(duration_ms);
+
+    let mut proc = rendering::VideoProcessor::from_file(input_url, false, 0, None).map_err(|e| e.to_string())?;
+
+    // Use a Stabilization instance local to this export, initializing the manager's shared instance for full-resolution buffers would break the concurrently-running preview
+    let mut stabilization = Stabilization::default();
+    stabilization.set_compute_params(ComputeParams::from_manager(stab));
+
+    let result = std::rc::Rc::new(RefCell::new(None::<Result<(), String>>));
+    let result2 = result.clone();
+    let output_path = gyroflow_core::filesystem::url_to_path(output_url).to_string();
+    let mut initialized = false;
+
+    proc.on_frame(move |timestamp_us, input_frame, _output_frame, _converter, _rate_control| {
+        let width  = input_frame.width()  as usize;
+        let height = input_frame.height() as usize;
+        if width == 0 || height == 0 { return Ok(()); }
+
+        // Take the first frame within half a frame interval of the target, so we land on the same frame the preview shows
+        if (timestamp_us as f64 / 1000.0) < timestamp_ms - frame_interval_ms / 2.0 { return Ok(()); }
+        if result2.borrow().is_some() { return Ok(()); }
+
+        if !initialized {
+            stabilization.init_size((width, height), output_size);
+            initialized = true;
+        }
+
+        result2.replace(Some(process_and_encode_single_frame(&stabilization, input_frame, timestamp_us + offset_us, (width, height), output_size, &output_path)));
+        Ok(())
+    });
+
+    proc.start_decoder_only(vec![(start_ms, end_ms)], Arc::new(AtomicBool::new(false))).map_err(|e| e.to_string())?;
+
+    match result.take() {
+        Some(Ok(()))  => Ok(output_url.to_string()),
+        Some(Err(e))  => Err(e),
+        None          => Err("Frame not found in range".into()),
+    }
+}
+
+// Convert a decoded frame to tightly-packed RGBA8, run it through `stabilization` and save the result to `output_path`
+fn process_and_encode_single_frame(
+    stabilization: &crate::core::stabilization::Stabilization,
+    input_frame: &mut ffmpeg_next::frame::Video,
+    timestamp_us: i64,
+    (width, height): (usize, usize),
+    (out_w, out_h): (usize, usize),
+    output_path: &str,
+) -> Result<(), String> {
+    use gyroflow_core::gpu::{ BufferDescription, Buffers, BufferSource };
+    use crate::core::stabilization::RGBA8;
+    use ffmpeg_next::format::Pixel;
+
+    let in_stride = width * 4;
+    let out_stride = out_w * 4;
+
+    // FFmpeg delivers frames in the native decoded format (e.g. YUV420P); the stabilizer
+    // expects tightly-packed RGBA8. Convert (a no-op scale when already RGBA), then repack
+    // to remove any row padding the scaler may have added.
+    let mut rgba_frame = ffmpeg_next::frame::Video::new(Pixel::RGBA, width as u32, height as u32);
+    if input_frame.format() == Pixel::RGBA {
+        rgba_frame.data_mut(0).copy_from_slice(input_frame.data(0));
+    } else {
+        let mut scaler = ffmpeg_next::software::scaling::Context::get(
+            input_frame.format(), width as u32, height as u32,
+            Pixel::RGBA,          width as u32, height as u32,
+            ffmpeg_next::software::scaling::flag::Flags::BILINEAR,
+        ).map_err(|e| e.to_string())?;
+        scaler.run(input_frame, &mut rgba_frame).map_err(|e| e.to_string())?;
+    }
+
+    let src = rgba_frame.data(0);
+    let src_stride = rgba_frame.stride(0);
+    let mut input_pixels = vec![0u8; height * in_stride];
+    for y in 0..height {
+        input_pixels[y * in_stride .. (y + 1) * in_stride]
+            .copy_from_slice(&src[y * src_stride .. y * src_stride + in_stride]);
+    }
+
+    let mut output_pixels = vec![0u8; out_h * out_stride];
+    stabilization.process_pixels::<RGBA8>(timestamp_us, None, &mut Buffers {
+        input:  BufferDescription { size: (width, height, in_stride),   data: BufferSource::Cpu { buffer: &mut input_pixels  }, ..Default::default() },
+        output: BufferDescription { size: (out_w, out_h, out_stride),   data: BufferSource::Cpu { buffer: &mut output_pixels }, ..Default::default() },
+    }, None).map_err(|e| e.to_string())?;
+
+    image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_raw(out_w as u32, out_h as u32, output_pixels)
+            .ok_or_else(|| "Failed to construct image buffer".to_string())?
+    ).into_rgb8().save(output_path).map_err(|e| e.to_string())
 }
 
 #[derive(Default, QObject)]

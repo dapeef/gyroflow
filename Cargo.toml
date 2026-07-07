@@ -49,6 +49,7 @@ argh = "0.1.19"
 indicatif = "0.18"
 rustfft = "6.4.1"
 crc32fast = "1.5.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 rodio = { default-features = false, features = ["vorbis", "playback"], version = "0.22" }
 filetime_creation = "0.2"
 

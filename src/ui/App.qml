@@ -269,6 +269,7 @@ Rectangle {
                         function updateModel(): void {
                             let m = [
                                 ["export",        isAddToQueue? QT_TRANSLATE_NOOP("Popup", "Export") : (render_queue.editing_job_id > 0? QT_TRANSLATE_NOOP("Popup", "Save") : QT_TRANSLATE_NOOP("Popup", "Add to render queue"))],
+                                ["export_frame",  QT_TRANSLATE_NOOP("Popup", "Export current frame")],
                                 ["create_preset", QT_TRANSLATE_NOOP("Popup", "Create settings preset")],
                                 ["apply_all",     QT_TRANSLATE_NOOP("Popup", "Apply selected settings to all items in the render queue")],
                                 ["export_proj:WithGyroData", QT_TRANSLATE_NOOP("Popup", "Export project file (including gyro data)")],
@@ -413,9 +414,18 @@ Rectangle {
                                     popup.close();
                                     renderBtn.btn.clicked();
                                 break;
+                                case "export_frame": {
+                                    const frameNum = window.videoArea.vid.currentFrame;
+                                    const baseName = (vidInfo.item.filename || "frame").replace(/\.[^.]+$/, "");
+                                    const suggestedName = baseName + "_" + frameNum + ".png";
+                                    exportFrameDialog.currentFolder = outputFile.folderUrl;
+                                    exportFrameDialog.suggestedName = suggestedName;
+                                    exportFrameDialog.open2();
+                                }
+                                break;
                                 case "create_preset": // Create preset
                                 case "apply_all": // Apply settings to render queue
-                                    const el = Qt.createComponent("SettingsSelector.qml").createObject(window, { type: index == 1? "preset" : "apply" });
+                                    const el = Qt.createComponent("SettingsSelector.qml").createObject(window, { type: action == "create_preset"? "preset" : "apply" });
                                     el.opened = true;
                                     el.onApply.connect((obj) => {
                                         const allData = JSON.parse(controller.export_gyroflow_data("Simple", window.getAdditionalProjectData()));
@@ -612,6 +622,13 @@ Rectangle {
         function onRequest_recompute(): void {
             Qt.callLater(controller.recompute_threaded);
         }
+        function onFrame_exported(url: string, error: string): void {
+            if (error.length > 0) {
+                messageBox(Modal.Error, qsTr("Failed to export frame: %1").arg(error), [ { text: qsTr("Ok") } ]);
+            } else {
+                showNotification(Modal.Info, qsTr("Frame exported to %1").arg("<b>" + filesystem.get_filename(url) + "</b>"));
+            }
+        }
         function openUpdatePage(): void {
             if (Qt.platform.os == "android") {
                 Qt.openUrlExternally("https://play.google.com/store/apps/details?id=xyz.gyroflow");
@@ -652,6 +669,17 @@ Rectangle {
         type: "output-project";
         property string projectType: "Simple";
         onAccepted: saveProjectToUrl(selectedFile, projectType);
+    }
+    FileDialog {
+        id: exportFrameDialog;
+        fileMode: FileDialog.SaveFile;
+        title: qsTr("Export frame");
+        nameFilters: [qsTr("PNG image") + " (*.png)", qsTr("JPEG image") + " (*.jpg *.jpeg)", qsTr("TIFF image") + " (*.tiff *.tif)"];
+        defaultSuffix: "png";
+        type: "output-frame";
+        property string suggestedName: "";
+        selectedFile: filesystem.get_file_url(currentFolder, suggestedName, false);
+        onAccepted: controller.export_frame(window.videoArea.vid.timestamp, selectedFile);
     }
     FileDialog {
         id: presetFileDialog;
